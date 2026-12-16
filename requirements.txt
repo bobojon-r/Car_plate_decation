@@ -1,3 +1,4 @@
 matplotlib
 pytesseract
-opencv-python
+# В OpenCV 5 класс CascadeClassifier убран из основного пакета
+opencv-python>=4.5,<5
