@@ -5,8 +5,8 @@
     --mode full   картинки - фото автомобилей (поиск номера + OCR).
 
 Пример:
-    python tools/download_ru_plates.py -n 100
-    python evaluate.py data/ru_plates
+    python tools/download_plates.py --split test -n 100
+    python evaluate.py data/ru_plates/test
 """
 import argparse
 import csv
@@ -34,6 +34,16 @@ def char_accuracy(pred, true):
     return max(0.0, 1 - prev[-1] / max(len(true), 1))
 
 
+_free = {}
+
+
+def free_ocr(path):
+    from plate_ocr import PlateOCR
+    if path not in _free:
+        _free[path] = PlateOCR(path)
+    return _free[path]
+
+
 def recognize_full(image, cascade, countries, engine="auto", model_path=DEFAULT_MODEL):
     if engine == "nn" or (engine == "auto" and Path(model_path).exists()):
         found = find_plates(image, cascade, countries, model_path)
@@ -55,18 +65,24 @@ def main():
     parser.add_argument("--cascade", default=DEFAULT_CASCADE)
     parser.add_argument("--engine", choices=["auto", "nn", "tesseract"], default="auto")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--any-format", action="store_true",
+                        help="читать без шаблона номера (для номеров других стран: KZ, KG ...)")
+    parser.add_argument("--labels", default="labels.csv", help="файл разметки внутри папки набора")
     parser.add_argument("--errors", type=Path, help="сохранить ошибки в CSV")
     args = parser.parse_args()
 
     cascade = load_cascade(args.cascade) if args.mode == "full" else None
-    rows = list(csv.DictReader(open(args.dataset / "labels.csv", encoding="utf-8")))
+    rows = list(csv.DictReader(open(args.dataset / args.labels, encoding="utf-8")))
     exact = chars = 0.0
     errors = []
     start = time.time()
     for row in rows:
         image = cv2.imread(str(args.dataset / "img" / row["file"]))
         true = normalize(row["plate"])
-        if args.mode == "crop":
+        if args.any_format:
+            from plate_ocr import greedy_decode
+            pred, raw = greedy_decode(free_ocr(args.model).log_probs(image)), []
+        elif args.mode == "crop":
             pred, raw = read_plate(image, args.country, args.engine, args.model)
         else:
             pred, raw = recognize_full(image, cascade, args.country,

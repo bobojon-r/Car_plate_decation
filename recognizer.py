@@ -168,8 +168,11 @@ def ocr(image, psm=7, whitelist=WHITELIST):
     return normalize(pytesseract.image_to_string(image, config=config))
 
 
-def _char_boxes(binary_inv):
-    """Рамки символов-кандидатов на бинарном изображении (символы белые)."""
+def _char_boxes(binary_inv, split_wide=True):
+    """Рамки символов-кандидатов на бинарном изображении (символы белые).
+
+    split_wide: делить слишком широкие компоненты пополам (склеенные цифры).
+    """
     H, W = binary_inv.shape
     n, _, stats, _ = cv2.connectedComponentsWithStats(binary_inv, connectivity=8)
     boxes = []
@@ -179,7 +182,7 @@ def _char_boxes(binary_inv):
             continue
         if w < 0.12 * h or w > 1.6 * h or area < 0.15 * w * h:
             continue
-        if w > 0.85 * h:  # две склеенные цифры: делим пополам
+        if split_wide and w > 0.85 * h:  # две склеенные цифры: делим пополам
             boxes += [(x, y, w // 2, h), (x + w // 2, y, w - w // 2, h)]
         else:
             boxes.append((x, y, w, h))

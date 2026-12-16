@@ -1,19 +1,23 @@
 """Обучение нейросети для чтения номера (свёрточная сеть + CTC) и экспорт в ONNX.
 
 Нужен PyTorch (только для обучения): pip install -r requirements-train.txt
-Данные: python tools/download_ru_plates.py --split train -n 20000
-        python tools/download_ru_plates.py --split val -n 2000
 
-Обучение на настоящих российских номерах + синтетических таджикских
-(tools/synth_tj.py), которые генерируются на лету:
+Данные (настоящие фото, Nomeroff Net, CC BY 4.0):
+    python tools/download_plates.py --dataset ru --split train -n 0 --full
+    python tools/download_plates.py --dataset ru --split val -n 2000
+    python tools/download_plates.py --dataset kz --split train -n 0 --full   (и val)
+    python tools/download_plates.py --dataset kg --split train -n 0 --full   (и val)
+Банк настоящих символов для таджикских номеров: tools/glyph_bank.py.
 
-    python tools/train_ocr.py --epochs 30 --synthetic 15000
+Каждая эпоха - выборка из источников с весами (--sources):
+    ru, kz, kg    - настоящие номера России, Казахстана, Кыргызстана;
+    tj_real       - настоящие таджикские номера из обучающей части (вырезки);
+    tj_font       - таджикские номера, нарисованные шрифтом (tools/synth_tj.py);
+    tj_glyph      - таджикские номера, собранные из настоящих символов.
 
-Дообучение с готовых весов (классы символов переносятся по алфавиту):
+    python tools/train_ocr.py --init models/plate_ocr.pt --epochs 20
 
-    python tools/train_ocr.py --init models/plate_ocr.pt --epochs 12 --synthetic 15000
-
-Результат: models/plate_ocr.onnx. Для работы программы PyTorch не нужен,
+Результат: models/plate_ocr.onnx (+ .pt). Для работы программы PyTorch не нужен,
 модель запускается через cv2.dnn (см. plate_ocr.py).
 """
 import argparse
@@ -27,27 +31,32 @@ import cv2
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
 from plate_ocr import ALPHABET, INPUT_H, INPUT_W, prepare  # noqa: E402
-from synth_tj import SyntheticTJ  # noqa: E402
+from synth_tj import GlyphTJ, SyntheticTJ  # noqa: E402
 
 CHAR_TO_ID = {c: i + 1 for i, c in enumerate(ALPHABET)}  # 0 - пустой символ CTC
+DATA = ROOT / "data"
+# Приоритет - таджикские номера: на них приходится больше половины каждой эпохи.
+DEFAULT_SOURCES = "ru=0.22,kg=0.15,kz=0.10,tj_real=0.10,tj_font=0.18,tj_glyph=0.25"
+REAL_DIRS = {"ru": DATA / "ru_plates", "kz": DATA / "kz_plates", "kg": DATA / "kg_plates",
+             "tj_real": DATA / "somon_tj" / "train_crops"}
 
 
 def load_split(folder):
-    rows = list(csv.DictReader(open(folder / "labels.csv", encoding="utf-8")))
-    data = []
-    for row in rows:
-        plate = row["plate"].upper()
-        if not plate or any(c not in CHAR_TO_ID for c in plate):
-            continue
-        img = cv2.imread(str(folder / "img" / row["file"]), cv2.IMREAD_GRAYSCALE)
-        if img is not None:
-            data.append((img, plate))
-    return data
+    """Список (путь к картинке, номер) из папки с img/ и labels.csv."""
+    items = []
+    if not (folder / "labels.csv").exists():
+        return items
+    for row in csv.DictReader(open(folder / "labels.csv", encoding="utf-8")):
+        plate = row["plate"].upper().replace(" ", "")
+        if plate and all(c in CHAR_TO_ID for c in plate):
+            items.append((str(folder / "img" / row["file"]), plate))
+    return items
 
 
 def augment(img, rng):
@@ -62,49 +71,64 @@ def augment(img, rng):
     img = pad[max(0, t):b, max(0, l):r]
     h, w = img.shape
     # Поворот и наклон.
-    m = cv2.getRotationMatrix2D((w / 2, h / 2), rng.uniform(-4, 4), rng.uniform(0.93, 1.05))
-    m[0, 1] += rng.uniform(-0.15, 0.15)
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), rng.uniform(-5, 5), rng.uniform(0.93, 1.05))
+    m[0, 1] += rng.uniform(-0.2, 0.2)
     img = cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
-    # Размытие, яркость, контраст, шум, инверсия иногда (тёмные номера).
+    # Размытие (в том числе движение), яркость, контраст, шум, сжатие JPEG.
     if rng.random() < 0.4:
         k = int(rng.choice([3, 5]))
         img = cv2.GaussianBlur(img, (k, k), 0)
+    if rng.random() < 0.15:
+        k = int(rng.integers(3, 9))
+        kernel = np.zeros((k, k), np.float32)
+        kernel[k // 2, :] = 1.0 / k
+        img = cv2.filter2D(img, -1, kernel)
     img = img.astype(np.float32) * rng.uniform(0.6, 1.4) + rng.uniform(-40, 40)
     if rng.random() < 0.4:
         img += rng.normal(0, rng.uniform(3, 12), img.shape)
     img = np.clip(img, 0, 255).astype(np.uint8)
-    if rng.random() < 0.3:  # сжатие JPEG
+    if rng.random() < 0.3:
         img = cv2.imdecode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, int(rng.integers(20, 70))])[1], 0)
     return img
 
 
-class PlateDataset(Dataset):
-    """Настоящие номера + n_synthetic синтетических таджикских (новые на каждой эпохе)."""
+class MixedDataset(Dataset):
+    """Индекс = (источник, номер элемента). Синтетика генерируется на лету."""
 
-    def __init__(self, data, train, n_synthetic=0):
-        self.data, self.train, self.n_synthetic = data, train, n_synthetic
-        self.synth = None
+    def __init__(self, real, synthetic, train):
+        self.real, self.synthetic, self.train = real, synthetic, train
+        self.index = [(name, i) for name, items in real.items() for i in range(len(items))]
+        self.index += [(name, i) for name, n in synthetic.items() for i in range(n)]
+        self.generators = {}
 
     def __len__(self):
-        return len(self.data) + self.n_synthetic
+        return len(self.index)
 
-    def __getitem__(self, i):
-        if i < len(self.data):
-            img, plate = self.data[i]
+    def _generator(self, name):
+        if name not in self.generators:  # свой генератор в каждом процессе загрузчика
+            seed = None if self.train else 12345
+            self.generators[name] = SyntheticTJ(seed) if name == "tj_font" else GlyphTJ(seed=seed)
+        return self.generators[name]
+
+    def __getitem__(self, k):
+        name, i = self.index[k]
+        if name in self.real:
+            path, plate = self.real[name][i]
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                img, plate = np.full((32, 128), 255, np.uint8), ""
         else:
-            if self.synth is None:  # свой генератор в каждом процессе загрузчика
-                self.synth = SyntheticTJ()
-            img, plate = self.synth.sample()
+            img, plate = self._generator(name).sample()
         if self.train:
             img = augment(img, np.random.default_rng())
         x = torch.from_numpy(prepare(img))[0]
         y = torch.tensor([CHAR_TO_ID[c] for c in plate], dtype=torch.long)
-        return x, y, plate
+        return x, y, plate, name
 
 
 def collate(batch):
-    xs, ys, plates = zip(*batch)
-    return torch.stack(xs), torch.cat(ys), torch.tensor([len(y) for y in ys]), plates
+    xs, ys, plates, names = zip(*batch)
+    return torch.stack(xs), torch.cat(ys), torch.tensor([len(y) for y in ys]), plates, names
 
 
 def conv(cin, cout, k=3, p=1):
@@ -147,26 +171,31 @@ def greedy(logp):
 
 
 def evaluate(model, loader):
+    """Точность по каждому источнику."""
     model.eval()
-    ok = n = 0
+    ok, n = {}, {}
     with torch.no_grad():
-        for x, _, _, plates in loader:
-            for p, t in zip(greedy(model(x)), plates):
-                ok += p == t
-                n += 1
-    return ok / max(n, 1)
+        for x, _, _, plates, names in loader:
+            for p, t, name in zip(greedy(model(x)), plates, names):
+                ok[name] = ok.get(name, 0) + (p == t)
+                n[name] = n.get(name, 0) + 1
+    return {name: ok[name] / n[name] for name in n}
 
 
-def load_with_alphabet(model, path, old_alphabet="0123456789ABEKMHOPCTYX"):
-    """Загружает веса, обученные со старым алфавитом: строки выходного слоя
-    переносятся по символам, для новых символов остаются случайными."""
+def load_weights(model, path, old_alphabet="0123456789ABEKMHOPCTYX"):
+    """Загружает веса. Если они обучены со старым алфавитом, строки выходного слоя
+    переносятся по символам, а для новых символов остаются случайными."""
     state = torch.load(path)
     head_w, head_b = "features.14.weight", "features.14.bias"
+    if state[head_w].shape[0] == len(ALPHABET) + 1:
+        model.load_state_dict(state)
+        print(f"Веса загружены из {path}", flush=True)
+        return
     new_w, new_b = model.state_dict()[head_w].clone(), model.state_dict()[head_b].clone()
     old = ["<blank>"] + list(old_alphabet)
     new = ["<blank>"] + list(ALPHABET)
     if state[head_w].shape[0] != len(old):
-        raise ValueError("Число классов в весах не совпадает со старым алфавитом")
+        raise ValueError("Число классов в весах не совпадает ни с одним алфавитом")
     for i, ch in enumerate(old):
         j = new.index(ch)
         new_w[j], new_b[j] = state[head_w][i], state[head_b][i]
@@ -175,34 +204,54 @@ def load_with_alphabet(model, path, old_alphabet="0123456789ABEKMHOPCTYX"):
     print(f"Веса загружены из {path}, новых символов: {len(new) - len(old)}", flush=True)
 
 
+def parse_sources(text):
+    out = {}
+    for part in text.split(","):
+        name, weight = part.split("=")
+        out[name.strip()] = float(weight)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="Обучение OCR номеров")
-    parser.add_argument("--data", type=Path, default=ROOT / "data" / "ru_plates")
-    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--sources", default=DEFAULT_SOURCES, help="источники и их доли в эпохе")
+    parser.add_argument("--epoch-size", type=int, default=60000, help="примеров за эпоху")
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--workers", type=int, default=6)
-    parser.add_argument("--synthetic", type=int, default=15000,
-                        help="синтетических таджикских номеров на эпоху")
+    parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--init", type=Path, help="начальные веса (.pt)")
     parser.add_argument("--out", type=Path, default=ROOT / "models" / "plate_ocr.onnx")
     args = parser.parse_args()
 
     torch.manual_seed(0)
     random.seed(0)
-    train_data, val_data = load_split(args.data / "train"), load_split(args.data / "val")
-    synth_val = [SyntheticTJ(seed=12345).sample() for _ in range(1000)]
-    print(f"train: {len(train_data)} + {args.synthetic} синт., val: {len(val_data)} + "
-          f"{len(synth_val)} синт.", flush=True)
-    train_loader = DataLoader(PlateDataset(train_data, True, args.synthetic), args.batch,
-                              shuffle=True, num_workers=args.workers, collate_fn=collate,
-                              drop_last=True, persistent_workers=True)
-    val_loader = DataLoader(PlateDataset(val_data, False), 256, num_workers=2, collate_fn=collate)
-    synth_loader = DataLoader(PlateDataset(synth_val, False), 256, collate_fn=collate)
+    sources = parse_sources(args.sources)
+    real_train = {n: load_split(REAL_DIRS[n] / ("train" if n != "tj_real" else ""))
+                  for n in sources if n in REAL_DIRS}
+    real_train = {n: items for n, items in real_train.items() if items}
+    synth = {n: 1 for n in sources if n.startswith("tj_") and n != "tj_real"}
+    for n in sources:
+        if n not in real_train and n not in synth:
+            print(f"ВНИМАНИЕ: источник {n} пуст и пропущен", flush=True)
+    train_set = MixedDataset(real_train, synth, train=True)
+    # Вес каждого элемента = доля источника / размер источника.
+    sizes = {n: len(v) for n, v in real_train.items()} | synth
+    weights = [sources[name] / sizes[name] for name, _ in train_set.index]
+    sampler = WeightedRandomSampler(weights, args.epoch_size, replacement=True)
+    train_loader = DataLoader(train_set, args.batch, sampler=sampler, num_workers=args.workers,
+                              collate_fn=collate, drop_last=True, persistent_workers=True)
+
+    real_val = {n: load_split(REAL_DIRS[n] / "val")[:2000] for n in ("ru", "kz", "kg") if n in real_train}
+    real_val = {n: v for n, v in real_val.items() if v}
+    val_set = MixedDataset(real_val, {n: 1000 for n in synth}, train=False)
+    val_loader = DataLoader(val_set, 256, num_workers=2, collate_fn=collate)
+    print("train:", {n: len(v) for n, v in real_train.items()}, "+ синтетика", list(synth),
+          "| val:", {n: len(v) for n, v in real_val.items()}, flush=True)
 
     model = PlateNet(len(ALPHABET) + 1)
     if args.init:
-        load_with_alphabet(model, args.init)
+        load_weights(model, args.init)
     print(f"параметров: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, epochs=args.epochs,
@@ -214,7 +263,7 @@ def main():
     for epoch in range(1, args.epochs + 1):
         model.train()
         start, total = time.time(), 0.0
-        for x, y, lengths, _ in train_loader:
+        for x, y, lengths, _, _ in train_loader:
             logp = model(x)[:, :, 0, :].permute(2, 0, 1)  # (T, N, C)
             t_len = torch.full((x.shape[0],), logp.shape[0], dtype=torch.long)
             loss = ctc(logp, y, t_len, lengths)
@@ -224,13 +273,14 @@ def main():
             opt.step()
             sched.step()
             total += loss.item()
-        acc_ru, acc_tj = evaluate(model, val_loader), evaluate(model, synth_loader)
-        acc = (acc_ru + acc_tj) / 2
+        accs = evaluate(model, val_loader)
+        acc = float(np.mean(list(accs.values())))
         if acc > best_acc:
             best_acc = acc
             torch.save(model.state_dict(), ckpt)
-        print(f"эпоха {epoch:2d}  loss {total / len(train_loader):.3f}  "
-              f"val RU {acc_ru:.1%}  синт. TJ {acc_tj:.1%}  ({time.time() - start:.0f} с)", flush=True)
+        report = "  ".join(f"{n} {a:.1%}" for n, a in sorted(accs.items()))
+        print(f"эпоха {epoch:2d}  loss {total / len(train_loader):.3f}  val: {report}  "
+              f"({time.time() - start:.0f} с)", flush=True)
 
     model.load_state_dict(torch.load(ckpt))
     model.eval()
