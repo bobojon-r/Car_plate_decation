@@ -1,11 +1,16 @@
-"""Поиск номера на фото и чтение символов."""
+"""Поиск номера на фото и чтение символов.
+
+Основной способ чтения - нейросеть (plate_ocr.py, models/plate_ocr.onnx).
+Если модели нет, используется Tesseract с проверкой формата.
+"""
 from collections import Counter
+from functools import lru_cache
 
 import cv2
 import numpy as np
-import pytesseract
 
 from plate_format import RU_LETTERS, TJ_LETTERS, match_plate, normalize
+from plate_ocr import DEFAULT_MODEL, PlateOCR
 
 WHITELIST = "".join(sorted(set(RU_LETTERS + TJ_LETTERS))) + "0123456789"
 PLATE_HEIGHT = 100  # к этой высоте приводится вырезанный номер перед OCR
@@ -60,6 +65,8 @@ def preprocess_variants(plate_bgr):
 
 
 def ocr(image, psm=7, whitelist=WHITELIST):
+    import pytesseract  # нужен только для запасного способа
+
     config = f"--psm {psm} --oem 3 -c tessedit_char_whitelist={whitelist}"
     return normalize(pytesseract.image_to_string(image, config=config))
 
@@ -123,11 +130,32 @@ def ocr_by_chars(gray):
     return "".join(chars)
 
 
-def read_plate(plate_bgr, countries=None):
+@lru_cache(maxsize=None)
+def _neural_ocr(path):
+    return PlateOCR(path)
+
+
+MIN_CONFIDENCE = 0.6  # ниже этого ответ нейросети считается ненадёжным
+
+
+def read_plate(plate_bgr, countries=None, engine="auto", model_path=DEFAULT_MODEL,
+               min_confidence=MIN_CONFIDENCE):
     """Читает номер с вырезанного изображения.
 
-    Возвращает (номер или None, список сырых строк OCR для отладки).
+    engine: "nn" - нейросеть, "tesseract" - Tesseract, "auto" - нейросеть, если есть модель.
+    Возвращает (номер или None, список строк для отладки).
     """
+    if engine == "nn" or (engine == "auto" and model_path.exists()):
+        result = _neural_ocr(str(model_path)).read(plate_bgr, countries)
+        if result is None:
+            return None, []
+        note = [f"{result.text} (уверенность {result.confidence:.0%})"]
+        return (result.text if result.confidence >= min_confidence else None), note
+    return read_plate_tesseract(plate_bgr, countries)
+
+
+def read_plate_tesseract(plate_bgr, countries=None):
+    """Запасной способ: Tesseract на нескольких вариантах изображения + проверка формата."""
     raw = [ocr(img) for img in preprocess_variants(plate_bgr).values()]
     gray = cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2GRAY) if plate_bgr.ndim == 3 else plate_bgr
     raw.append(ocr_by_chars(gray))

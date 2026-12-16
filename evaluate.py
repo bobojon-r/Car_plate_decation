@@ -16,6 +16,7 @@ from pathlib import Path
 import cv2
 
 from plate_format import normalize
+from plate_ocr import DEFAULT_MODEL
 from recognizer import crop_plate, detect_plates, load_cascade, read_plate
 
 ROOT = Path(__file__).resolve().parent
@@ -33,9 +34,9 @@ def char_accuracy(pred, true):
     return max(0.0, 1 - prev[-1] / max(len(true), 1))
 
 
-def recognize_full(image, cascade, countries):
+def recognize_full(image, cascade, countries, **kw):
     for rect in detect_plates(image, cascade):
-        text, raw = read_plate(crop_plate(image, rect), countries)
+        text, raw = read_plate(crop_plate(image, rect), countries, **kw)
         if text:
             return text, raw
     return None, []
@@ -48,6 +49,8 @@ def main():
     parser.add_argument("--country", action="append", choices=["RU", "TJ"],
                         help="ограничить форматы (можно несколько раз)")
     parser.add_argument("--cascade", default=DEFAULT_CASCADE)
+    parser.add_argument("--engine", choices=["auto", "nn", "tesseract"], default="auto")
+    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--errors", type=Path, help="сохранить ошибки в CSV")
     args = parser.parse_args()
 
@@ -60,9 +63,10 @@ def main():
         image = cv2.imread(str(args.dataset / "img" / row["file"]))
         true = normalize(row["plate"])
         if args.mode == "crop":
-            pred, raw = read_plate(image, args.country)
+            pred, raw = read_plate(image, args.country, args.engine, args.model)
         else:
-            pred, raw = recognize_full(image, cascade, args.country)
+            pred, raw = recognize_full(image, cascade, args.country,
+                                       engine=args.engine, model_path=args.model)
         pred = pred or ""
         exact += pred == true
         chars += char_accuracy(pred, true)

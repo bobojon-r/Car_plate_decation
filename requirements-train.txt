@@ -1,0 +1,4 @@
+-r requirements.txt
+# Только для обучения нейросети (tools/train_ocr.py)
+torch>=2.0
+onnx

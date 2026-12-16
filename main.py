@@ -1,7 +1,7 @@
 """Распознавание автомобильных номеров (Россия, Таджикистан) на фотографии.
 
-Цепочка: каскад Хаара находит номер -> вырезка -> несколько вариантов
-подготовки изображения -> Tesseract -> проверка и исправление формата номера.
+Цепочка: каскад Хаара находит номер -> вырезка -> нейросеть читает номер
+с учётом его формата (запасной вариант без модели - Tesseract).
 """
 import argparse
 from pathlib import Path
@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import matplotlib.pyplot as plt
 
-from recognizer import crop_plate, detect_plates, load_cascade, preprocess_variants, read_plate
+from recognizer import crop_plate, detect_plates, load_cascade, read_plate
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_IMAGE = BASE_DIR / "Cars" / "1.jpg"
@@ -31,6 +31,8 @@ def parse_args():
                         help="строгость детектора (minNeighbors): больше = меньше ложных срабатываний")
     parser.add_argument("--country", action="append", choices=["RU", "TJ"],
                         help="искать только номера этой страны (можно указать несколько раз)")
+    parser.add_argument("--engine", choices=["auto", "nn", "tesseract"], default="auto",
+                        help="чем читать номер: нейросеть (по умолчанию) или Tesseract")
     parser.add_argument("--no-show", action="store_true", help="не показывать окна с изображениями")
     return parser.parse_args()
 
@@ -47,19 +49,18 @@ def main():
 
     for i, rect in enumerate(rects, start=1):
         plate = crop_plate(image, rect)
-        text, raw = read_plate(plate, args.country)
+        text, raw = read_plate(plate, args.country, args.engine)
+        details = ", ".join(r for r in raw if r) or "ничего"
         if text:
-            print(f"Номер авто #{i}: {text}")
+            print(f"Номер авто #{i}: {text}  [{details}]")
         else:
-            print(f"Номер авто #{i}: не распознан (OCR прочитал: {', '.join(r for r in raw if r) or 'ничего'})")
+            print(f"Номер авто #{i}: не распознан  [прочитано: {details}]")
 
         if not args.no_show:
-            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 2.5))
-            ax1.imshow(cv2.cvtColor(plate, cv2.COLOR_BGR2RGB))
-            ax2.imshow(preprocess_variants(plate)["otsu"], cmap="gray")
-            for ax in (ax1, ax2):
-                ax.axis("off")
-            fig.suptitle(f"#{i}: {text or '?'}")
+            plt.figure(figsize=(5, 1.8))
+            plt.imshow(cv2.cvtColor(plate, cv2.COLOR_BGR2RGB))
+            plt.axis("off")
+            plt.title(f"#{i}: {text or 'не распознан'}")
 
     if not args.no_show:
         plt.show()

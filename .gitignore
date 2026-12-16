@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 # Скачиваемые наборы данных (см. tools/download_ru_plates.py)
 data/
+# Промежуточные веса обучения; в репозитории только models/plate_ocr.onnx
+models/*.pt

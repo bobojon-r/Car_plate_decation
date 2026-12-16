@@ -69,7 +69,7 @@ def _fit(chars, pattern, letters):
     return "".join(out), fixes
 
 
-def _region_ok(country, text):
+def region_ok(country, text):
     if country == "RU":
         region = text[6:]
         # Трёхзначные коды регионов начинаются с 1, 7 или 9 (102, 777, 977 ...).
@@ -95,7 +95,7 @@ def match_plate(raw, countries=None, max_drop=2):
             for removed in combinations(range(len(chars)), drop):
                 kept = [c for i, c in enumerate(chars) if i not in removed]
                 fitted = _fit(kept, pattern, fmt.letters)
-                if fitted is None or not _region_ok(fmt.country, fitted[0]):
+                if fitted is None or not region_ok(fmt.country, fitted[0]):
                     continue
                 cand = PlateMatch(fitted[0], fmt.country, fitted[1] + drop)
                 if best is None or cand.corrections < best.corrections:
