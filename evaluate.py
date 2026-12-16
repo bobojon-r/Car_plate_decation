@@ -1,0 +1,85 @@
+"""Оценка точности распознавания на размеченном наборе.
+
+Набор: папка с labels.csv (колонки file, plate) и картинками в img/.
+    --mode crop   картинки - уже вырезанные номера (проверяется только OCR);
+    --mode full   картинки - фото автомобилей (поиск номера + OCR).
+
+Пример:
+    python tools/download_ru_plates.py -n 100
+    python evaluate.py data/ru_plates
+"""
+import argparse
+import csv
+import time
+from pathlib import Path
+
+import cv2
+
+from plate_format import normalize
+from recognizer import crop_plate, detect_plates, load_cascade, read_plate
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_CASCADE = ROOT / "haar_cascades" / "haarcascade_russian_plate_number.xml"
+
+
+def char_accuracy(pred, true):
+    """Доля верных символов (через расстояние Левенштейна)."""
+    prev = list(range(len(true) + 1))
+    for i, p in enumerate(pred, 1):
+        cur = [i]
+        for j, t in enumerate(true, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (p != t)))
+        prev = cur
+    return max(0.0, 1 - prev[-1] / max(len(true), 1))
+
+
+def recognize_full(image, cascade, countries):
+    for rect in detect_plates(image, cascade):
+        text, raw = read_plate(crop_plate(image, rect), countries)
+        if text:
+            return text, raw
+    return None, []
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Оценка точности распознавания номеров")
+    parser.add_argument("dataset", type=Path)
+    parser.add_argument("--mode", choices=["crop", "full"], default="crop")
+    parser.add_argument("--country", action="append", choices=["RU", "TJ"],
+                        help="ограничить форматы (можно несколько раз)")
+    parser.add_argument("--cascade", default=DEFAULT_CASCADE)
+    parser.add_argument("--errors", type=Path, help="сохранить ошибки в CSV")
+    args = parser.parse_args()
+
+    cascade = load_cascade(args.cascade) if args.mode == "full" else None
+    rows = list(csv.DictReader(open(args.dataset / "labels.csv", encoding="utf-8")))
+    exact = chars = 0.0
+    errors = []
+    start = time.time()
+    for row in rows:
+        image = cv2.imread(str(args.dataset / "img" / row["file"]))
+        true = normalize(row["plate"])
+        if args.mode == "crop":
+            pred, raw = read_plate(image, args.country)
+        else:
+            pred, raw = recognize_full(image, cascade, args.country)
+        pred = pred or ""
+        exact += pred == true
+        chars += char_accuracy(pred, true)
+        if pred != true:
+            errors.append((row["file"], true, pred or "-", " | ".join(raw)))
+
+    n = len(rows)
+    print(f"Номеров: {n}, время на номер: {(time.time() - start) / max(n, 1):.2f} с")
+    print(f"Полностью верно: {exact / n:.1%}   верных символов: {chars / n:.1%}")
+    if errors:
+        print("\nОшибки (файл / правильно / распознано / сырые строки OCR):")
+        for e in errors:
+            print("  " + " / ".join(e))
+    if args.errors:
+        with open(args.errors, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows([("file", "true", "pred", "raw"), *errors])
+
+
+if __name__ == "__main__":
+    main()
