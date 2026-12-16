@@ -135,7 +135,9 @@ def _neural_ocr(path):
     return PlateOCR(path)
 
 
-MIN_CONFIDENCE = 0.6  # ниже этого ответ нейросети считается ненадёжным
+# Ниже этого ответ сети считается ненадёжным. На настоящих номерах уверенность ~1.0,
+# на ложных срабатываниях каскада (фары, логотипы, вывески) - не выше ~0.8.
+MIN_CONFIDENCE = 0.9
 
 
 def read_plate(plate_bgr, countries=None, engine="auto", model_path=DEFAULT_MODEL,
