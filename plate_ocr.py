@@ -17,7 +17,7 @@ import numpy as np
 
 from plate_format import DIGITS, FORMATS, region_ok
 
-ALPHABET = "0123456789ABEKMHOPCTYX"
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 INPUT_H, INPUT_W = 32, 128
 DEFAULT_MODEL = Path(__file__).resolve().parent / "models" / "plate_ocr.onnx"
 NEG = -1e9
@@ -36,7 +36,8 @@ def prepare(gray):
 class OcrResult:
     text: str
     country: str
-    confidence: float  # 0..1: средняя вероятность символов на найденном пути
+    confidence: float  # 0..1: вероятность самого сомнительного символа
+    fit: float = 1.0   # 0..1: насколько путь с форматом близок к лучшему пути без формата
 
 
 @lru_cache(maxsize=None)
@@ -74,8 +75,12 @@ def _lattice(pattern, letters):
     return np.array(labels), pred_idx, starts, ends, np.array(pos)
 
 
-def constrained_decode(logp, pattern, letters):
-    """Лучший путь CTC под шаблон. logp: (T, C). Возвращает (лог. вероятность, строка)."""
+def constrained_decode(logp, pattern, letters, return_probs=False):
+    """Лучший путь CTC под шаблон. logp: (T, C).
+
+    Возвращает (лог. вероятность пути, строка) или, с return_probs, ещё и
+    вероятность каждого символа (максимум по полосам, где он стоит на пути).
+    """
     labels, pred_idx, starts, ends, pos = _lattice(pattern, letters)
     T = logp.shape[0]
     emit = logp[:, labels]  # (T, S)
@@ -89,18 +94,23 @@ def constrained_decode(logp, pattern, letters):
         score = cand[np.arange(len(labels)), arg] + emit[t]
     end = max(ends, key=lambda s: score[s])
     if score[end] <= NEG / 2:
-        return NEG, None
+        return (NEG, None, []) if return_probs else (NEG, None)
     best, s = score[end], end
     path = [s]
     for t in range(T - 1, 0, -1):
         s = back[t, s]
         path.append(s)
-    text, prev = [], None
-    for s in reversed(path):
-        if labels[s] and s != prev:
-            text.append(ALPHABET[labels[s] - 1])
+    text, probs, prev = [], [], None
+    for t, s in enumerate(reversed(path)):
+        if labels[s]:
+            p = float(np.exp(logp[t, labels[s]]))
+            if s != prev:
+                text.append(ALPHABET[labels[s] - 1])
+                probs.append(p)
+            else:
+                probs[-1] = max(probs[-1], p)
         prev = s
-    return best, "".join(text)
+    return (best, "".join(text), probs) if return_probs else (best, "".join(text))
 
 
 def greedy_decode(logp):
@@ -131,13 +141,13 @@ class PlateOCR:
             if countries and fmt.country not in countries:
                 continue
             for pattern in fmt.patterns:
-                score, text = constrained_decode(logp, pattern, fmt.letters)
+                score, text, probs = constrained_decode(logp, pattern, fmt.letters, True)
                 if text is None or not region_ok(fmt.country, text):
                     continue
                 if best is None or score > best[0]:
-                    best = (score, text, fmt.country)
+                    best = (score, text, fmt.country, probs)
         if best is None:
             return None
-        score, text, country = best
-        confidence = float(np.exp((score - free) / len(text)))
-        return OcrResult(text, country, confidence)
+        score, text, country, probs = best
+        fit = float(np.exp((score - free) / len(text)))
+        return OcrResult(text, country, min(min(probs), fit), fit)

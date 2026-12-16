@@ -17,7 +17,7 @@ import cv2
 
 from plate_format import normalize
 from plate_ocr import DEFAULT_MODEL
-from recognizer import crop_plate, detect_plates, load_cascade, read_plate
+from recognizer import crop_plate, detect_plates, find_plates, load_cascade, read_plate
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CASCADE = ROOT / "haar_cascades" / "haarcascade_russian_plate_number.xml"
@@ -34,7 +34,11 @@ def char_accuracy(pred, true):
     return max(0.0, 1 - prev[-1] / max(len(true), 1))
 
 
-def recognize_full(image, cascade, countries, **kw):
+def recognize_full(image, cascade, countries, engine="auto", model_path=DEFAULT_MODEL):
+    if engine == "nn" or (engine == "auto" and Path(model_path).exists()):
+        found = find_plates(image, cascade, countries, model_path)
+        return (found[0][0], [f"{t} ({c:.0%})" for t, c, _ in found]) if found else (None, [])
+    kw = {"engine": engine, "model_path": model_path}
     for rect in detect_plates(image, cascade):
         text, raw = read_plate(crop_plate(image, rect), countries, **kw)
         if text:

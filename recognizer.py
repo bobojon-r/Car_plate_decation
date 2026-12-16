@@ -44,6 +44,103 @@ def crop_plate(image_bgr, rect):
     return image_bgr[y + top:y + h - bottom, x + left:x + w - right]
 
 
+def contour_candidates(image_bgr, max_side=1000):
+    """Кандидаты в номера по контурам, в том числе наклонённые.
+
+    Символы номера дают плотную полосу вертикальных перепадов яркости. Градиент по x,
+    порог и морфологическое закрытие склеивают символы в одно пятно; пятна с
+    пропорциями номера становятся кандидатами. Возвращает повёрнутые прямоугольники
+    ((cx, cy), (w, h), angle) в координатах исходного изображения.
+    """
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    scale = min(1.0, max_side / max(gray.shape))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
+    small = cv2.GaussianBlur(small, (3, 3), 0)
+    grad = cv2.convertScaleAbs(cv2.Sobel(small, cv2.CV_16S, 1, 0, ksize=3))
+    _, binary = cv2.threshold(grad, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    H, W = small.shape
+    masks = []
+    # Мелкие и средние номера: склеиваем символы в полосу (ядро зависит от размера номера).
+    for k in (max(9, W // 60), max(15, W // 35), max(25, W // 15)):
+        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                                  cv2.getStructuringElement(cv2.MORPH_RECT, (k, max(3, k // 6))))
+        masks.append(cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))))
+    # Крупные номера: сам номер - светлый прямоугольник, тёмные символы внутри закрываем.
+    _, bright = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    k = max(15, W // 25)
+    masks.append(cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))))
+    rects = []
+    for mask in masks:
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in contours:
+            (cx, cy), (w, h), angle = cv2.minAreaRect(c)
+            if w < h:
+                w, h, angle = h, w, angle - 90
+            if angle < -45:
+                angle += 180
+            if angle > 45:
+                angle -= 180
+            if h < 8 or w < 40 or not (2.0 <= w / h <= 8.0) or w * h > 0.7 * W * H:
+                continue
+            rects.append(((cx / scale, cy / scale), (w / scale, h / scale), angle))
+    return rects
+
+
+def crop_rotated(image_bgr, rect, pad_w=0.08, pad_h=0.3):
+    """Вырезает повёрнутый прямоугольник и выпрямляет его."""
+    (cx, cy), (w, h), angle = rect
+    w, h = w * (1 + pad_w), h * (1 + pad_h)
+    side = int(np.hypot(w, h)) + 4
+    x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    patch = image_bgr[y0:int(cy + side / 2), x0:int(cx + side / 2)]
+    if patch.size == 0:
+        return patch
+    center = (cx - x0, cy - y0)
+    m = cv2.getRotationMatrix2D(center, angle, 1.0)
+    rotated = cv2.warpAffine(patch, m, (patch.shape[1], patch.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+    return cv2.getRectSubPix(rotated, (max(1, int(w)), max(1, int(h))), center)
+
+
+def find_plates(image_bgr, cascade, countries=None, model_path=DEFAULT_MODEL,
+                min_confidence=None, max_candidates=60):
+    """Ищет и читает номера: кандидаты от каскада и контуров, проверка нейросетью.
+
+    Возвращает список (номер, уверенность, ((cx, cy), (w, h), angle)) без повторов,
+    от самого уверенного. Кандидаты, которые сеть не прочитала уверенно, отбрасываются.
+    """
+    min_confidence = MIN_CONFIDENCE if min_confidence is None else min_confidence
+    ocr = _neural_ocr(str(model_path))
+    candidates = []
+    for x, y, w, h in detect_plates(image_bgr, cascade, min_neighbors=3):
+        candidates.append((crop_plate(image_bgr, (x, y, w, h)), ((x + w / 2, y + h / 2), (w, h), 0.0)))
+    for rect in contour_candidates(image_bgr)[:max_candidates]:
+        for pad_w, pad_h in ((0.08, 0.3), (0.2, 0.6)):
+            candidates.append((crop_rotated(image_bgr, rect, pad_w, pad_h), rect))
+    groups = {}
+    for crop, rect in candidates:
+        if crop.size == 0 or min(crop.shape[:2]) < 8:
+            continue
+        result = ocr.read(crop, countries)
+        if result and result.confidence >= min_confidence:
+            groups.setdefault(result.text, []).append((result.confidence, rect))
+    # Чаще прочитанный и более уверенный ответ - первым. Ответ, который лежит на
+    # месте уже выбранного номера, - это другое прочтение того же номера: выбрасываем.
+    ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), -max(c for c, _ in kv[1])))
+    chosen = []
+    for text, reads in ranked:
+        confidence, rect = max(reads, key=lambda r: r[0])
+        if any(_inside(rect[0], other) or _inside(other[0], rect) for _, _, other in chosen):
+            continue
+        chosen.append((text, confidence, rect))
+    return chosen
+
+
+def _inside(point, rect):
+    """Лежит ли точка внутри повёрнутого прямоугольника."""
+    box = cv2.boxPoints(rect).astype(np.float32)
+    return cv2.pointPolygonTest(box, (float(point[0]), float(point[1])), False) >= 0
+
+
 def _resize(gray, height=PLATE_HEIGHT):
     scale = height / gray.shape[0]
     return cv2.resize(gray, (max(1, int(gray.shape[1] * scale)), height), interpolation=cv2.INTER_CUBIC)
@@ -135,8 +232,9 @@ def _neural_ocr(path):
     return PlateOCR(path)
 
 
-# Ниже этого ответ сети считается ненадёжным. На настоящих номерах уверенность ~1.0,
-# на ложных срабатываниях каскада (фары, логотипы, вывески) - не выше ~0.8.
+# Уверенность = вероятность самого сомнительного символа. Ниже порога ответ считается
+# ненадёжным. Подобрано на 8674 кандидатах (Somon.tj, Cars, размытые фото Central Asia):
+# ни один неверный кандидат не набрал 0.9, а верные набирают в среднем ~0.93.
 MIN_CONFIDENCE = 0.9
 
 

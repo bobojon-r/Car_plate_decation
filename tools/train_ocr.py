@@ -4,7 +4,14 @@
 Данные: python tools/download_ru_plates.py --split train -n 20000
         python tools/download_ru_plates.py --split val -n 2000
 
-    python tools/train_ocr.py --epochs 40
+Обучение на настоящих российских номерах + синтетических таджикских
+(tools/synth_tj.py), которые генерируются на лету:
+
+    python tools/train_ocr.py --epochs 30 --synthetic 15000
+
+Дообучение с готовых весов (классы символов переносятся по алфавиту):
+
+    python tools/train_ocr.py --init models/plate_ocr.pt --epochs 12 --synthetic 15000
 
 Результат: models/plate_ocr.onnx. Для работы программы PyTorch не нужен,
 модель запускается через cv2.dnn (см. plate_ocr.py).
@@ -25,6 +32,7 @@ from torch.utils.data import DataLoader, Dataset
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from plate_ocr import ALPHABET, INPUT_H, INPUT_W, prepare  # noqa: E402
+from synth_tj import SyntheticTJ  # noqa: E402
 
 CHAR_TO_ID = {c: i + 1 for i, c in enumerate(ALPHABET)}  # 0 - пустой символ CTC
 
@@ -71,14 +79,22 @@ def augment(img, rng):
 
 
 class PlateDataset(Dataset):
-    def __init__(self, data, train):
-        self.data, self.train = data, train
+    """Настоящие номера + n_synthetic синтетических таджикских (новые на каждой эпохе)."""
+
+    def __init__(self, data, train, n_synthetic=0):
+        self.data, self.train, self.n_synthetic = data, train, n_synthetic
+        self.synth = None
 
     def __len__(self):
-        return len(self.data)
+        return len(self.data) + self.n_synthetic
 
     def __getitem__(self, i):
-        img, plate = self.data[i]
+        if i < len(self.data):
+            img, plate = self.data[i]
+        else:
+            if self.synth is None:  # свой генератор в каждом процессе загрузчика
+                self.synth = SyntheticTJ()
+            img, plate = self.synth.sample()
         if self.train:
             img = augment(img, np.random.default_rng())
         x = torch.from_numpy(prepare(img))[0]
@@ -141,6 +157,24 @@ def evaluate(model, loader):
     return ok / max(n, 1)
 
 
+def load_with_alphabet(model, path, old_alphabet="0123456789ABEKMHOPCTYX"):
+    """Загружает веса, обученные со старым алфавитом: строки выходного слоя
+    переносятся по символам, для новых символов остаются случайными."""
+    state = torch.load(path)
+    head_w, head_b = "features.14.weight", "features.14.bias"
+    new_w, new_b = model.state_dict()[head_w].clone(), model.state_dict()[head_b].clone()
+    old = ["<blank>"] + list(old_alphabet)
+    new = ["<blank>"] + list(ALPHABET)
+    if state[head_w].shape[0] != len(old):
+        raise ValueError("Число классов в весах не совпадает со старым алфавитом")
+    for i, ch in enumerate(old):
+        j = new.index(ch)
+        new_w[j], new_b[j] = state[head_w][i], state[head_b][i]
+    state[head_w], state[head_b] = new_w, new_b
+    model.load_state_dict(state)
+    print(f"Веса загружены из {path}, новых символов: {len(new) - len(old)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Обучение OCR номеров")
     parser.add_argument("--data", type=Path, default=ROOT / "data" / "ru_plates")
@@ -148,19 +182,27 @@ def main():
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--synthetic", type=int, default=15000,
+                        help="синтетических таджикских номеров на эпоху")
+    parser.add_argument("--init", type=Path, help="начальные веса (.pt)")
     parser.add_argument("--out", type=Path, default=ROOT / "models" / "plate_ocr.onnx")
     args = parser.parse_args()
 
     torch.manual_seed(0)
     random.seed(0)
     train_data, val_data = load_split(args.data / "train"), load_split(args.data / "val")
-    print(f"train: {len(train_data)}, val: {len(val_data)}", flush=True)
-    train_loader = DataLoader(PlateDataset(train_data, True), args.batch, shuffle=True,
-                              num_workers=args.workers, collate_fn=collate, drop_last=True,
-                              persistent_workers=True)
+    synth_val = [SyntheticTJ(seed=12345).sample() for _ in range(1000)]
+    print(f"train: {len(train_data)} + {args.synthetic} синт., val: {len(val_data)} + "
+          f"{len(synth_val)} синт.", flush=True)
+    train_loader = DataLoader(PlateDataset(train_data, True, args.synthetic), args.batch,
+                              shuffle=True, num_workers=args.workers, collate_fn=collate,
+                              drop_last=True, persistent_workers=True)
     val_loader = DataLoader(PlateDataset(val_data, False), 256, num_workers=2, collate_fn=collate)
+    synth_loader = DataLoader(PlateDataset(synth_val, False), 256, collate_fn=collate)
 
     model = PlateNet(len(ALPHABET) + 1)
+    if args.init:
+        load_with_alphabet(model, args.init)
     print(f"параметров: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, epochs=args.epochs,
@@ -182,18 +224,19 @@ def main():
             opt.step()
             sched.step()
             total += loss.item()
-        acc = evaluate(model, val_loader)
+        acc_ru, acc_tj = evaluate(model, val_loader), evaluate(model, synth_loader)
+        acc = (acc_ru + acc_tj) / 2
         if acc > best_acc:
             best_acc = acc
             torch.save(model.state_dict(), ckpt)
         print(f"эпоха {epoch:2d}  loss {total / len(train_loader):.3f}  "
-              f"val {acc:.1%}  ({time.time() - start:.0f} с)", flush=True)
+              f"val RU {acc_ru:.1%}  синт. TJ {acc_tj:.1%}  ({time.time() - start:.0f} с)", flush=True)
 
     model.load_state_dict(torch.load(ckpt))
     model.eval()
     torch.onnx.export(model, torch.zeros(1, 1, INPUT_H, INPUT_W), str(args.out),
                       input_names=["image"], output_names=["logp"], opset_version=13, dynamo=False)
-    print(f"Лучшая точность на val: {best_acc:.1%}. Модель: {args.out}")
+    print(f"Лучшая средняя точность на val: {best_acc:.1%}. Модель: {args.out}")
 
 
 if __name__ == "__main__":

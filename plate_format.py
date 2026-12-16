@@ -6,7 +6,12 @@ Tesseract часто путает похожие буквы и цифры (O/0, 
 
 Форматы (L - буква, D - цифра):
     RU: L DDD LL DD(D)   например A123BC77, A123BC777
-    TJ: DDDD LL DD       например 1234AB01
+    TJ: DDDD LL DD       например 1234AB01 (физические лица)
+        DDD LL DD        например 700SH03 (юридические лица)
+
+Таджикские номера с 2014 года пишутся латиницей. Википедия перечисляет буквы
+A B E K M H O P C T X + D J Z Y, но на реальных номерах (объявления Somon.tj)
+встречаются и Q, F, L, N, R, S, U, V, W, поэтому разрешена вся латиница.
 """
 from dataclasses import dataclass
 from itertools import combinations
@@ -35,7 +40,7 @@ class PlateFormat:
 
 FORMATS = (
     PlateFormat("RU", ("LDDDLLDD", "LDDDLLDDD"), RU_LETTERS),
-    PlateFormat("TJ", ("DDDDLLDD",), TJ_LETTERS),
+    PlateFormat("TJ", ("DDDDLLDD", "DDDLLDD"), TJ_LETTERS),
 )
 
 

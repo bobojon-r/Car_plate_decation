@@ -61,3 +61,29 @@ class DecoderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PipelineTest(unittest.TestCase):
+    """Вся цепочка на фото из Cars/ (нужна модель models/plate_ocr.onnx)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+
+        from plate_ocr import DEFAULT_MODEL
+        if not DEFAULT_MODEL.exists():
+            raise unittest.SkipTest("нет модели")
+        import cv2
+
+        from recognizer import find_plates, load_cascade
+        root = Path(__file__).resolve().parent.parent
+        cascade = load_cascade(root / "haar_cascades" / "haarcascade_russian_plate_number.xml")
+        cls.read = staticmethod(lambda name: [t for t, _, _ in find_plates(cv2.imread(str(root / "Cars" / name)), cascade)])
+
+    def test_modern_plates(self):
+        self.assertEqual(self.read("1.jpg"), ["X003YA78"])
+        self.assertEqual(self.read("4.jpg"), ["T064AH124"])
+
+    def test_soviet_plate_is_rejected(self):
+        # Буквы Б и Д не бывают на современных номерах: лучше «не распознан», чем мусор.
+        self.assertEqual(self.read("3.jpg"), [])
