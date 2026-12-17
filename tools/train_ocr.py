@@ -43,8 +43,9 @@ CHAR_TO_ID = {c: i + 1 for i, c in enumerate(ALPHABET)}  # 0 - пустой си
 DATA = ROOT / "data"
 # Приоритет - таджикские номера: на них приходится больше половины каждой эпохи.
 DEFAULT_SOURCES = "ru=0.22,kg=0.15,kz=0.10,tj_real=0.10,tj_font=0.18,tj_glyph=0.25"
-REAL_DIRS = {"ru": DATA / "ru_plates", "kz": DATA / "kz_plates", "kg": DATA / "kg_plates",
-             "tj_real": DATA / "somon_tj" / "train_crops"}
+REAL_DIRS = {"ru": DATA / "ru_plates", "kz": DATA / "kz_plates", "kg": DATA / "kg_plates"}
+# Вырезки настоящих таджикских номеров (tools/make_tj_crops.py) из обучающих частей наборов фото.
+TJ_CROP_DIRS = [DATA / "somon_tj" / "train_crops", DATA / "tj_photos" / "train_crops"]
 
 
 def load_split(folder):
@@ -227,8 +228,9 @@ def main():
     torch.manual_seed(0)
     random.seed(0)
     sources = parse_sources(args.sources)
-    real_train = {n: load_split(REAL_DIRS[n] / ("train" if n != "tj_real" else ""))
-                  for n in sources if n in REAL_DIRS}
+    real_train = {n: load_split(REAL_DIRS[n] / "train") for n in sources if n in REAL_DIRS}
+    if "tj_real" in sources:
+        real_train["tj_real"] = [item for d in TJ_CROP_DIRS for item in load_split(d)]
     real_train = {n: items for n, items in real_train.items() if items}
     synth = {n: 1 for n in sources if n.startswith("tj_") and n != "tj_real"}
     for n in sources:
